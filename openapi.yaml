@@ -1,0 +1,282 @@
+openapi: 3.1.0
+info:
+  title: MyQuery REST API
+  version: v1
+  description: |
+    Runs SQL on the MySQL connections saved in MyQuery and browses their databases.
+
+    - Every request needs `Authorization: Bearer <token>`. Tokens are created in the web
+      interface (API tokens) or with `php restapi.php token:create <name> [read|write] [conn_ids]`.
+    - A **read** token only runs SELECT, SHOW, DESCRIBE, DESC, EXPLAIN, WITH, TABLE, VALUES, USE
+      and HELP, always inside a READ ONLY transaction. A **write** token runs any SQL.
+    - A token can be limited to some connections: the others do not exist for it (404).
+    - Connections are managed only from the web interface; passwords are never returned.
+    - Every call to `/v1/query` is recorded in `restapi.log`.
+servers:
+  - url: /restapi
+    description: With the bundled .htaccess (Apache mod_rewrite)
+  - url: /restapi.php
+    description: Without URL rewriting
+
+security:
+  - bearer: []
+
+paths:
+  /v1:
+    get:
+      summary: API version, token in use and endpoint list
+      responses:
+        '200': { description: OK }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/connections:
+    get:
+      summary: Connections this token can use (without passwords)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Connection' }
+
+  /v1/connections/{conn}/databases:
+    get:
+      summary: Databases of a connection
+      parameters:
+        - $ref: '#/components/parameters/conn'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:   { type: string }
+                    system: { type: boolean, description: information_schema, mysql, performance_schema or sys }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{conn}/databases/{db}/objects:
+    get:
+      summary: Tables, views, procedures, functions, triggers and events of a database
+      parameters:
+        - $ref: '#/components/parameters/conn'
+        - { name: db, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:    { type: string }
+                        rows:    { type: [integer, 'null'], description: Estimate on InnoDB }
+                        engine:  { type: [string, 'null'] }
+                        comment: { type: string }
+                  views:      { $ref: '#/components/schemas/NameList' }
+                  procedures: { $ref: '#/components/schemas/NameList' }
+                  functions:  { $ref: '#/components/schemas/NameList' }
+                  triggers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:  { type: string }
+                        table: { type: string }
+                  events:     { $ref: '#/components/schemas/NameList' }
+
+  /v1/connections/{conn}/databases/{db}/tables/{table}/columns:
+    get:
+      summary: Columns of a table or view
+      parameters:
+        - $ref: '#/components/parameters/conn'
+        - { name: db,    in: path, required: true, schema: { type: string } }
+        - { name: table, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:     { type: string }
+                    type:     { type: string, example: 'varchar(255)' }
+                    nullable: { type: boolean }
+                    key:      { type: string, description: 'PRI, UNI, MUL or empty' }
+                    default:  { type: [string, 'null'] }
+                    extra:    { type: string }
+                    comment:  { type: string }
+
+  /v1/definition:
+    get:
+      summary: SHOW CREATE of an object
+      parameters:
+        - { name: conn, in: query, required: true, schema: { type: string } }
+        - { name: db,   in: query, required: true, schema: { type: string } }
+        - name: type
+          in: query
+          required: true
+          schema: { type: string, enum: [TABLE, VIEW, PROCEDURE, FUNCTION, TRIGGER, EVENT] }
+        - { name: name, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type: { type: string }
+                  name: { type: string }
+                  sql:  { type: string }
+
+  /v1/query:
+    post:
+      summary: Runs one or more SQL statements
+      description: |
+        Statements are separated by `;`. The `DELIMITER` command is supported, as in the mysql
+        client, to create procedures, functions and triggers. They run in order on the same
+        session and stop at the first error. `USE` changes the database for the next ones.
+        Each result set is cut at `limit` rows (`truncated: true`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conn]
+              properties:
+                conn:       { type: string, description: Connection id }
+                db:         { type: string, description: Initial database (optional) }
+                sql:        { type: string, description: The SQL. Use this or sql_base64 }
+                sql_base64: { type: string, description: The SQL base64-encoded, to get past web application firewalls }
+                limit:      { type: integer, default: 1000, minimum: 1, maximum: 100000 }
+            example:
+              conn: c6b2047972e6fd5.21762152
+              db: shop
+              sql: SELECT id, email FROM customers ORDER BY id DESC LIMIT 10
+      responses:
+        '200':
+          description: Every statement ran
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QueryResult' }
+        '403':
+          description: Read token and a statement that is not a read (nothing was run)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      statement: { type: string }
+        '422':
+          description: A statement failed. The body is a QueryResult plus error and code (sql_error)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/QueryResult'
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+
+  parameters:
+    conn:
+      name: conn
+      in: path
+      required: true
+      schema: { type: string }
+      description: Connection id (from /v1/connections)
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+        code:
+          type: string
+          enum: [auth_required, missing_param, bad_param, bad_json, connection_not_found,
+                 read_only, sql_error, not_found, method_not_allowed, db_error, server_error]
+
+    Connection:
+      type: object
+      properties:
+        id:   { type: string }
+        name: { type: string }
+        host: { type: string }
+        port: { type: integer }
+        user: { type: string }
+
+    NameList:
+      type: array
+      items:
+        type: object
+        properties:
+          name: { type: string }
+
+    QueryResult:
+      type: object
+      properties:
+        conn:      { type: string }
+        read_only: { type: boolean }
+        db:        { type: [string, 'null'], description: Current database after the last statement }
+        skipped:   { type: integer, description: Statements not run after an error }
+        results:
+          type: array
+          description: One entry per result set (a CALL can return several)
+          items:
+            type: object
+            properties:
+              sql:       { type: string }
+              db:        { type: [string, 'null'] }
+              time_ms:   { type: number }
+              ddl:       { type: boolean }
+              kind:      { type: string, enum: [rows, affected, error] }
+              columns:
+                type: array
+                description: Only for kind=rows
+                items:
+                  type: object
+                  properties:
+                    name:  { type: string }
+                    type:  { type: string, description: 'Native MySQL type: LONG, VAR_STRING, NEWDECIMAL...' }
+                    table: { type: string }
+              rows:
+                type: array
+                description: |
+                  Only for kind=rows. Each row is an array in the order of columns. Values are
+                  strings or null; binary data comes as 0x... hex.
+                items:
+                  type: array
+                  items: { type: [string, 'null'] }
+              count:     { type: integer }
+              truncated: { type: boolean }
+              affected:  { type: integer, description: Only for kind=affected }
+              insert_id: { type: string,  description: Only for INSERT/REPLACE with AUTO_INCREMENT }
+              error:     { type: string,  description: Only for kind=error }

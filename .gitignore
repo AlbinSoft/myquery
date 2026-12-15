@@ -1,0 +1,9 @@
+# Data with secrets: must not be versioned
+connections.data.php
+auth_config.php
+restapi_tokens.php
+restapi.log
+*.tmp
+
+# Local notes: not versioned
+di-*.txt

@@ -1,0 +1,6 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# The update scripts need their native line endings (also in the GitHub zip)
+*.sh  text eol=lf
+*.bat text eol=crlf

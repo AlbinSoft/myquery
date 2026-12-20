@@ -19,25 +19,30 @@ function lsSet(key, value) {
 
 // --- API ----------------------------------------------------------------------
 
+// body: an object (sent as JSON) or a FormData (to upload files)
 async function api(action, body = {}) {
-    const res = await fetch(`api.php?action=${action}`, {
+    const isForm = body instanceof FormData;
+    const res    = await fetch(`api.php?action=${action}`, {
         method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(body),
+        headers: isForm ? {} : { 'Content-Type': 'application/json' },
+        body:    isForm ? body : JSON.stringify(body),
     });
     let json;
     try { json = await res.json(); }
     catch { throw new Error(`Invalid response from the server (HTTP ${res.status})`); }
     if (!json.ok) {
         if (json.code === 'auth_required') authenticated.value = false;
-        throw new Error(json.error ?? 'Unknown error');
+        throw Object.assign(new Error(json.error ?? 'Unknown error'), { code: json.code });
     }
     return json.data;
 }
 
 // SQL travels base64-encoded (UTF-8 safe) so web application firewalls do not block it
 function b64(text) {
-    const bytes = new TextEncoder().encode(text);
+    return bytesToB64(new TextEncoder().encode(text));
+}
+
+function bytesToB64(bytes) {
     let bin = '';
     for (let idx = 0; idx < bytes.length; idx += 0x8000) {
         bin += String.fromCharCode(...bytes.subarray(idx, idx + 0x8000));
@@ -73,6 +78,7 @@ const ICONS = {
     logout:   'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9',
     update:   'M12 3v12 M7 10l5 5 5-5 M5 21h14',
     tab:      'M3 7h18v13H3z M3 7l3-4h6l2 4',
+    upload:   'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12',
 };
 
 function Icon({ name, size = 14, fill = false }) {
@@ -160,6 +166,8 @@ const tokensOpen   = signal(false);
 const passwordOpen = signal(false);
 const historyOpen  = signal(false);
 const cellDialog   = signal(null);    // { column, value }
+const importDialog = signal(null);    // { file, connId, db }
+const importRun    = signal(null);    // progress of the import, see startImport
 
 // --- PERSISTENCE --------------------------------------------------------------
 
@@ -591,17 +599,23 @@ function runActive() {
 
 // --- TOOLBAR ------------------------------------------------------------------
 
-function Toolbar({ tab }) {
-    const dbsKey = nodeKey('c', tab.connId);
+// Database names of a connection, for a select. The current one is always in the list.
+function useDbNames(connId, current) {
+    const dbsKey = nodeKey('c', connId);
     const dbs    = treeData.value[dbsKey]?.data ?? [];
-    const run    = tabRuns.value[tab.id];
 
     useEffect(() => {
-        if (tab.connId && !treeData.value[dbsKey]) loadNode(dbsKey, loaders.dbs(tab.connId));
-    }, [tab.connId]);
+        if (connId && !treeData.value[dbsKey]) loadNode(dbsKey, loaders.dbs(connId));
+    }, [connId]);
 
     const dbNames = dbs.map(db => db.name);
-    if (tab.db && !dbNames.includes(tab.db)) dbNames.unshift(tab.db);
+    if (current && !dbNames.includes(current)) dbNames.unshift(current);
+    return dbNames;
+}
+
+function Toolbar({ tab }) {
+    const dbNames = useDbNames(tab.connId, tab.db);
+    const run     = tabRuns.value[tab.id];
 
     return html`<div class="toolbar">
         <select class="sel" value=${tab.connId ?? ''} onChange=${evt => updateTab(tab.id, { connId: evt.target.value, db: '' })}>
@@ -622,6 +636,7 @@ function Toolbar({ tab }) {
                 <input type="number" min="1" max="100000" value=${rowLimit.value}
                     onChange=${evt => rowLimit.value = clamp(parseInt(evt.target.value, 10) || 1000, 1, 100000)} />
             </label>
+            <button class="btn" onClick=${pickImportFile} title="Run a .sql file, like mysql < backup.sql (you can also drop it on the page)"><${Icon} name="upload" size=12 /> Import</button>
             <button class="btn" onClick=${() => historyOpen.value = true} title="Query history"><${Icon} name="history" size=12 /> History</button>
         </span>
     </div>`;
@@ -1138,6 +1153,271 @@ function CellDialog() {
     </${Modal}>`;
 }
 
+// --- IMPORT -------------------------------------------------------------------
+// Runs a script file like "mysql < backup.sql". The file is not loaded in memory: it is sent in
+// pieces, and the server says how far it got (always the end of a statement) to cut the next one.
+
+const PIECE_SIZE     = 1024 * 1024;
+const PIECE_MAX      = 64 * 1024 * 1024;   // a statement bigger than this is not a statement
+const IMPORT_ERR_MAX = 200;                // errors listed; all of them are counted
+
+function fmtBytes(bytes) {
+    if (bytes < 1024)        return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function pickImportFile() {
+    const input    = document.createElement('input');
+    input.type     = 'file';
+    input.accept   = '.sql,.gz,.txt';
+    input.onchange = () => input.files[0] && openImport(input.files[0]);
+    input.click();
+}
+
+function openImport(file) {
+    if (importRun.value?.running) { notify('There is an import running', true); return; }
+    const tab          = activeTab();
+    importRun.value    = null;
+    importDialog.value = { file, connId: tab.connId, db: tab.db ?? '' };
+}
+
+function closeImport() {
+    if (importRun.value?.running) return;
+    importDialog.value = null;
+    importRun.value    = null;
+}
+
+async function packPiece(blob) {
+    let data = blob;
+    if ('CompressionStream' in window) {
+        data = await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+    }
+    return new Blob([bytesToB64(new Uint8Array(await data.arrayBuffer()))]);
+}
+
+// Unpacks a .gz and returns the content and the offset where the SQL starts
+async function readScript(file) {
+    let   blob = file;
+    const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    if (head[0] === 0x1F && head[1] === 0x8B) {
+        if (!('DecompressionStream' in window)) throw new Error('This browser cannot read .gz files: unpack it first');
+        try   { blob = await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).blob(); }
+        catch { throw new Error('The .gz file is damaged'); }
+    }
+    const bom = new Uint8Array(await blob.slice(0, 3).arrayBuffer());
+    if ((bom[0] === 0xFF && bom[1] === 0xFE) || (bom[0] === 0xFE && bom[1] === 0xFF)) {
+        // Typical of "mysqldump > file.sql" in PowerShell
+        throw new Error('The file is encoded in UTF-16. Save it as UTF-8 and try again.');
+    }
+    const hasBom = bom[0] === 0xEF && bom[1] === 0xBB && bom[2] === 0xBF;
+    return { blob, start: hasBom ? 3 : 0 };
+}
+
+async function startImport({ file, connId, db, force }) {
+    const started = performance.now();
+    const patch   = data => importRun.value = { ...importRun.value, ...data, ms: performance.now() - started };
+
+    importRun.value = {
+        running: true, stopping: false, outcome: null,   // outcome: done | stopped | failed
+        offset: 0, total: file.size, line: 1, db, statements: 0, affected: 0,
+        errors: [], errorCount: 0, message: null, ms: 0,
+    };
+    try {
+        const { blob, start } = await readScript(file);
+        let offset = start;
+        let line   = 1;
+        let size   = PIECE_SIZE;
+        let state  = b64(JSON.stringify({ db }));
+        let asFile = true;   // false when the server does not accept file uploads
+        patch({ total: blob.size });
+
+        while (offset < blob.size) {
+            if (importRun.value.stopping) {
+                patch({ running: false, outcome: 'stopped', message: `Stopped before line ${line}. What was already run stays in the database.` });
+                return;
+            }
+            const final = offset + size >= blob.size;
+            const form  = new FormData();
+            form.append('conn',  connId);
+            form.append('state', state);
+            form.append('final', final ? '1' : '');
+            form.append('force', force ? '1' : '');
+            const piece = await packPiece(blob.slice(offset, offset + size));
+            let   data;
+            if (asFile) {
+                form.append('piece', piece, 'piece.txt');
+                try { data = await api('import', form); }
+                catch (err) {
+                    if (err.code !== 'upload_failed') throw err;
+                    // Nothing was run. Again as a normal field, which does not need the temporary folder of PHP
+                    console.warn(err.message);
+                    asFile = false;
+                    form.delete('piece');
+                }
+            }
+            if (!asFile) {
+                form.append('piece', await piece.text());
+                data = await api('import', form);
+            }
+
+            const run    = importRun.value;
+            const errors = data.errors.map(item => ({ ...item, line: item.line + line }));
+            offset += data.consumed;
+            line   += data.lines;
+            state   = data.state;
+            patch({
+                offset, line,
+                db:         data.db ?? run.db,
+                statements: run.statements + data.statements,
+                affected:   run.affected   + data.affected,
+                errors:     [...run.errors, ...errors].slice(0, IMPORT_ERR_MAX),
+                errorCount: run.errorCount + data.error_count,
+            });
+
+            if (data.stopped) {
+                const undone = data.rolled_back ? ' The transaction that was open has been rolled back.' : '';
+                patch({ running: false, outcome: 'failed', message: `Stopped at the error. What was run before it stays in the database.${undone}` });
+                return;
+            }
+            if (data.consumed > 0) {
+                size = PIECE_SIZE;
+            } else {
+                // Not even one statement fits in the piece
+                size *= 2;
+                if (size > PIECE_MAX) throw new Error(`The statement at line ${line} is too big or never ends (a quote not closed?)`);
+            }
+        }
+        patch({ running: false, outcome: 'done' });
+    } catch (err) {
+        const run = importRun.value;
+        patch({ running: false, outcome: 'failed', message: `${err.message}\nThe last confirmed position is line ${run.line}; some statements after it may have been run.` });
+    } finally {
+        refreshConn(connId);
+    }
+}
+
+function ImportDialog() {
+    const { file, connId, db } = importDialog.value;
+    const [force, setForce]    = useState(false);
+    const dbNames              = useDbNames(connId, db);
+    const run                  = importRun.value;
+
+    // Leaving the page would cut the import in half
+    useEffect(() => {
+        if (!run?.running) return;
+        const onLeave = evt => evt.preventDefault();
+        window.addEventListener('beforeunload', onLeave);
+        return () => window.removeEventListener('beforeunload', onLeave);
+    }, [!!run?.running]);
+
+    const percent = run ? (run.total ? Math.floor(run.offset / run.total * 100) : 100) : 0;
+
+    return html`<${Modal} title="Import a SQL file" onClose=${closeImport} wide=${true}>
+        <div class="import-file"><b>${file.name}</b> <span class="muted">${fmtBytes(file.size)}</span></div>
+
+        ${!run && html`
+            <div class="modal-row">
+                <div class="field">
+                    <label>Connection</label>
+                    <select class="sel" value=${connId ?? ''} onChange=${evt => importDialog.value = { file, connId: evt.target.value, db: '' }}>
+                        <option value="" disabled>Connection...</option>
+                        ${connections.value.map(conn => html`<option value=${conn.id}>${conn.name}</option>`)}
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Database</label>
+                    <select class="sel" value=${db} onChange=${evt => importDialog.value = { file, connId, db: evt.target.value }}>
+                        <option value="">(none: the file chooses it with USE)</option>
+                        ${dbNames.map(name => html`<option value=${name}>${name}</option>`)}
+                    </select>
+                </div>
+            </div>
+            <div class="field">
+                <label class="check"><input type="checkbox" checked=${force} onChange=${evt => setForce(evt.target.checked)} /> Continue after errors (like mysql --force)</label>
+            </div>
+            <p class="modal-text">
+                Every statement of the file runs on the real database, and there is no undo.
+                If the file has its own <code>USE</code>, it replaces the database chosen here.
+            </p>`}
+
+        ${run && html`
+            <div class="progress"><div class="progress-bar ${run.outcome ?? ''}" style="width:${percent}%"></div></div>
+            <div class="import-stats">
+                <span>${percent}%</span>
+                <span>${fmtBytes(run.offset)} of ${fmtBytes(run.total)}</span>
+                <span>${run.statements.toLocaleString()} statement(s)</span>
+                <span>${run.affected.toLocaleString()} row(s) affected</span>
+                <span>${(run.ms / 1000).toFixed(1)} s</span>
+                <span class="muted">${[connName(connId), run.db].filter(Boolean).join(' / ')}</span>
+            </div>
+            ${run.outcome === 'done' && html`<div class="test-msg ${run.errorCount ? 'err' : 'ok'}">
+                ${run.errorCount ? `Finished with ${run.errorCount.toLocaleString()} error(s)` : 'Finished without errors'}
+            </div>`}
+            ${run.message && html`<div class="test-msg import-msg ${run.outcome === 'failed' ? 'err' : ''}">${run.message}</div>`}
+            ${run.errors.length > 0 && html`<div class="import-errors">
+                ${run.errors.map(item => html`<div class="import-error">
+                    <div><b>Line ${item.line.toLocaleString()}</b> ${item.error}</div>
+                    <code>${shortSql(item.sql)}</code>
+                </div>`)}
+                ${run.errorCount > run.errors.length && html`<div class="muted">... and ${(run.errorCount - run.errors.length).toLocaleString()} more</div>`}
+            </div>`}`}
+
+        <div class="modal-actions">
+            ${!run && html`
+                <button class="btn" onClick=${pickImportFile}>Choose another file</button>
+                <span class="spacer"></span>
+                <button class="btn" onClick=${closeImport}>Cancel</button>
+                <button class="btn btn-accent" disabled=${!connId} onClick=${() => startImport({ file, connId, db, force })}>Run the file</button>`}
+            ${run?.running && html`<button class="btn btn-danger" disabled=${run.stopping}
+                onClick=${() => importRun.value = { ...importRun.value, stopping: true }}>${run.stopping ? 'Stopping...' : 'Stop'}</button>`}
+            ${run && !run.running && html`<button class="btn btn-accent" onClick=${closeImport}>Close</button>`}
+        </div>
+    </${Modal}>`;
+}
+
+// A file can be dropped anywhere on the page
+function DropZone() {
+    const [over, setOver] = useState(false);
+
+    useEffect(() => {
+        let   depth   = 0;   // dragenter and dragleave also fire for every child element
+        const hasFile = evt => [...(evt.dataTransfer?.types ?? [])].includes('Files');
+
+        function onEnter(evt) {
+            if (!hasFile(evt)) return;
+            evt.preventDefault();
+            depth++;
+            setOver(true);
+        }
+        function onOver(evt) {
+            if (hasFile(evt)) evt.preventDefault();   // without this the browser opens the file
+        }
+        function onLeave(evt) {
+            if (!hasFile(evt)) return;
+            depth = Math.max(0, depth - 1);
+            if (!depth) setOver(false);
+        }
+        function onDrop(evt) {
+            if (!hasFile(evt)) return;
+            evt.preventDefault();
+            depth = 0;
+            setOver(false);
+            const files = evt.dataTransfer.files;
+            if (files.length > 1) notify('Drop only one file', true);
+            else if (files[0])    openImport(files[0]);
+        }
+
+        const handlers = { dragenter: onEnter, dragover: onOver, dragleave: onLeave, drop: onDrop };
+        for (const [name, handler] of Object.entries(handlers)) window.addEventListener(name, handler);
+        return () => {
+            for (const [name, handler] of Object.entries(handlers)) window.removeEventListener(name, handler);
+        };
+    }, []);
+
+    return over ? html`<div class="drop-zone"><div><${Icon} name="upload" size=32 /> Drop the .sql file to run it</div></div>` : null;
+}
+
 // --- LOGIN --------------------------------------------------------------------
 
 function Login() {
@@ -1211,6 +1491,8 @@ function Workspace() {
         ${passwordOpen.value && html`<${PasswordDialog} />`}
         ${historyOpen.value  && html`<${HistoryDialog} />`}
         ${cellDialog.value   && html`<${CellDialog} />`}
+        ${importDialog.value && html`<${ImportDialog} />`}
+        <${DropZone} />
         <${Toast} />
     </div>`;
 }

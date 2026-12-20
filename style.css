@@ -766,6 +766,70 @@ code, pre { font-family: var(--code); }
     overflow: hidden;
 }
 
+/* -- Import ------------------------------------------------------------------ */
+
+.import-file {
+    margin-bottom: 14px;
+    font-size: 13px;
+    word-break: break-all;
+}
+
+.progress {
+    height: 8px;
+    background: var(--item);
+    border-radius: 4px;
+    overflow: hidden;
+}
+.progress-bar {
+    height: 100%;
+    background: var(--accent);
+    transition: width .2s;
+}
+.progress-bar.done    { background: var(--ok); }
+.progress-bar.stopped { background: var(--warn); }
+
+.import-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin: 10px 0 14px;
+}
+.import-msg { white-space: pre-wrap; }
+
+.import-errors {
+    max-height: 40vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.import-error {
+    background: #1c1c28;
+    border-radius: 6px;
+    padding: 8px 10px;
+    line-height: 1.5;
+    color: #ff6b9a;
+    word-break: break-word;
+}
+.import-error b    { color: var(--bright); margin-right: 6px; }
+.import-error code { color: #9a9ab0; font-size: 13px; }
+
+.drop-zone {
+    position: fixed;
+    inset: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(25,25,29,.9);
+    border: 2px dashed var(--accent);
+    border-radius: 12px;
+    font-size: 18px;
+    color: #fff;
+    z-index: 250;
+    pointer-events: none;
+}
+.drop-zone .icon { margin-right: 10px; }
+
 .cell-value {
     background: #15151c;
     border-radius: 6px;

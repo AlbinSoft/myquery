@@ -22,9 +22,24 @@ function ok(mixed $data): void {
     exit;
 }
 
-function fail(string $msg): void {
-    echo json_encode(['ok' => false, 'error' => $msg], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+function fail(string $msg, ?string $code = null): void {
+    echo json_encode(['ok' => false, 'error' => $msg, 'code' => $code], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
+}
+
+// Reason of a failed upload. $error is null when PHP received no file at all.
+function uploadProblem(?int $error): string {
+    $limits = 'upload_max_filesize = ' . ini_get('upload_max_filesize') . ', post_max_size = ' . ini_get('post_max_size');
+    $tmpDir = ini_get('upload_tmp_dir') ?: sys_get_temp_dir();
+    return match ($error) {   // strict: null (no file) is not 0 (UPLOAD_ERR_OK)
+        null                  => 'PHP received no file (file_uploads = ' . (ini_get('file_uploads') ? 'On' : 'Off') . ", $limits)",
+        UPLOAD_ERR_INI_SIZE   => "a statement of the file is bigger than the limits ($limits)",
+        UPLOAD_ERR_PARTIAL    => 'it arrived incomplete',
+        UPLOAD_ERR_NO_TMP_DIR => "the temporary folder of PHP does not exist ($tmpDir)",
+        UPLOAD_ERR_CANT_WRITE => "PHP cannot write in its temporary folder ($tmpDir)",
+        UPLOAD_ERR_OK         => "PHP cannot read the file from its temporary folder ($tmpDir)",
+        default               => "PHP upload error $error",
+    };
 }
 
 function connOrFail(mixed $id): array {
@@ -119,6 +134,7 @@ function runUpdate(): int {
 
 function readAuthHash(): ?string {
     if (!file_exists(AUTH_FILE)) return null;   // never configured: the first login sets it
+    if (filesize(AUTH_FILE)===0) return null;   // never configured: the first login sets it
     $cfg = readPhpData(AUTH_FILE);
     if (!is_array($cfg) || empty($cfg['password_hash'])) {
         // The file exists but is corrupt/empty: it is not treated as "not configured"
@@ -311,6 +327,34 @@ try {
 
             set_time_limit(0);
             ok(runScript(pdo($conn, $db), $stmts, $limit, $db));
+        }
+
+        // Runs a piece of a script file. Multipart instead of JSON: firewalls limit the size
+        // of a normal body much more than the size of an uploaded file.
+        case 'import': {
+            // Where file uploads do not work, the client sends the piece again as a normal field
+            $piece = $_POST['piece'] ?? null;
+            if ($piece === null) {
+                $error = $_FILES['piece']['error'] ?? null;
+                $piece = $error === UPLOAD_ERR_OK ? @file_get_contents($_FILES['piece']['tmp_name']) : false;
+                if ($piece === false) fail('The server did not accept the upload: ' . uploadProblem($error), 'upload_failed');
+            }
+            $conn = connOrFail($_POST['conn'] ?? '');
+            $sql  = decodeSql($piece);
+            if (str_starts_with($sql, "\x1F\x8B")) {   // gzip
+                if (!function_exists('gzdecode')) fail('The server does not have the PHP zlib extension');
+                $sql = gzdecode($sql);
+                if ($sql === false) fail('The piece of the file arrived damaged');
+            }
+            $state = json_decode(decodeSql($_POST['state'] ?? ''), true);
+            if (!is_array($state)) fail('Invalid import state');
+
+            set_time_limit(0);
+            $result = importChunk($conn, $sql, $state, !empty($_POST['final']), !empty($_POST['force']));
+            // The client only keeps it and sends it back
+            $result['db']    = $result['state']['db'] ?? null;
+            $result['state'] = base64_encode(json_encode($result['state'], JSON_THROW_ON_ERROR));
+            ok($result);
         }
 
         // Runs a read statement again without row limit and streams it as a file

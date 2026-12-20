@@ -47,6 +47,7 @@ host is usually `localhost`).
 | Full value of a cell | Double click it (JSON is shown indented) |
 | Sort a result | Click the column header (ascending, descending, off) |
 | Export | **CSV** / **JSON** on each result: the statement runs again without row limit |
+| Run a file | **Import** button, or drop the `.sql` / `.sql.gz` file anywhere on the page |
 | History | **History** button: the last 300 queries, stored in the browser |
 
 Clicking a tree object reuses the current tab if it is empty or was filled by
@@ -67,6 +68,26 @@ DELIMITER ;
 ```
 
 Uncomment the `DROP` to replace it.
+
+### Importing a file
+
+The equivalent of `mysql < backup.sql`. The browser sends the file in pieces of
+about 1 MB and each request works for some 10 seconds, so the size of the file
+does not matter: neither `upload_max_filesize` nor the time limit of the hosting
+applies to the whole. Keep the page open until it finishes.
+
+It stops at the first error and shows its line, or goes on if you tick
+**Continue after errors**.
+
+Each request is a new MySQL connection. The current database, `SET` variables,
+`@variables`, `LAST_INSERT_ID()` and the delimiter are carried from one to the next,
+with these limits for files that need more than one request:
+
+- A transaction is committed at the end of each request and opened again in the next
+  one, so an error only undoes the last part.
+- Temporary tables and `LOCK TABLES` end with each request.
+- A single statement has to fit in the upload limits of the server (compressed) and
+  in `max_allowed_packet`.
 
 ## REST API
 

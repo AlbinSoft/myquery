@@ -229,18 +229,21 @@ function showCreate(PDO $pdo, string $db, string $type, string $name): string {
 // Splits a script into statements. Respects quotes, backticks and comments, and understands
 // the DELIMITER command of the mysql client (needed to create procedures, functions and triggers).
 function splitSql(string $sql): array {
-    $stmts   = [];
-    $delim   = ';';
+    $stmts = [];
+    foreach (scanSql($sql) as $item) { if ($item['sql'] !== null) $stmts[] = $item['sql']; }
+    return $stmts;
+}
+
+// Same, one statement at a time and able to work on a piece of a bigger script.
+// Each item: sql (null when only a DELIMITER or an empty statement was read), end (offset right
+// after it) and delim (the delimiter from there on): enough to go on later from that point.
+// With $final = false the text is cut at any place: what is left after the last delimiter is
+// incomplete and is not returned.
+function scanSql(string $sql, string $delim = ';', bool $final = true): Generator {
     $buf     = '';
     $hasCode = false;   // the buffer has something besides whitespace and comments
     $len     = strlen($sql);
     $pos     = 0;
-
-    $push = function() use (&$stmts, &$buf, &$hasCode) {
-        if ($hasCode) $stmts[] = trim($buf);
-        $buf     = '';
-        $hasCode = false;
-    };
 
     while ($pos < $len) {
         $char = $sql[$pos];
@@ -248,29 +251,34 @@ function splitSql(string $sql): array {
         // DELIMITER: only at the start of a line, before any code of the statement
         if (!$hasCode && ($pos === 0 || $sql[$pos - 1] === "\n")
             && preg_match('/\G[ \t]*DELIMITER[ \t]+(\S+)[^\n]*/i', $sql, $match, 0, $pos)) {
+            $end = $pos + strlen($match[0]);
+            if (!$final && $end >= $len) return;   // the line may be cut
             $delim = $match[1];
             $buf   = '';
-            $pos  += strlen($match[0]);
+            $pos   = $end;
+            yield ['sql' => null, 'end' => $pos, 'delim' => $delim];
             continue;
         }
 
         // End of statement
         if (substr($sql, $pos, strlen($delim)) === $delim) {
-            $push();
             $pos += strlen($delim);
+            yield ['sql' => $hasCode ? trim($buf) : null, 'end' => $pos, 'delim' => $delim];
+            $buf     = '';
+            $hasCode = false;
             continue;
         }
 
         // Strings and quoted identifiers
         if ($char === "'" || $char === '"' || $char === '`') {
-            $end = $pos + 1;
+            $end  = $pos + 1;
+            $stop = $char === '`' ? '`' : $char . '\\';
             while ($end < $len) {
+                $end += strcspn($sql, $stop, $end);
+                if ($end >= $len) break;
                 if ($sql[$end] === '\\' && $char !== '`') { $end += 2; continue; }
-                if ($sql[$end] === $char) {
-                    if ($end + 1 < $len && $sql[$end + 1] === $char) { $end += 2; continue; }   // doubled quote
-                    break;
-                }
-                $end++;
+                if ($end + 1 < $len && $sql[$end + 1] === $char) { $end += 2; continue; }   // doubled quote
+                break;
             }
             $buf    .= substr($sql, $pos, $end - $pos + 1);
             $hasCode = true;
@@ -303,12 +311,11 @@ function splitSql(string $sql): array {
         if (!ctype_space($char)) $hasCode = true;
         $pos++;
     }
-    $push();
-    return $stmts;
+    if ($final) yield ['sql' => $hasCode ? trim($buf) : null, 'end' => $len, 'delim' => $delim];
 }
 
-// First keyword of a statement, skipping whitespace, comments and opening parentheses
-function firstKeyword(string $sql): string {
+// Skips the whitespace, comments and opening parentheses before the code of a statement
+function skipComments(string $sql): string {
     $rest = $sql;
     while (true) {
         $rest = ltrim($rest, " \t\r\n(");
@@ -324,9 +331,13 @@ function firstKeyword(string $sql): string {
             $rest = substr($rest, $end + 1);
             continue;
         }
-        break;
+        return $rest;
     }
-    return preg_match('/^[A-Za-z]+/', $rest, $match) ? strtoupper($match[0]) : '';
+}
+
+// First keyword of a statement, skipping whitespace, comments and opening parentheses
+function firstKeyword(string $sql): string {
+    return preg_match('/^[A-Za-z]+/', skipComments($sql), $match) ? strtoupper($match[0]) : '';
 }
 
 function isReadStatement(string $sql): bool {
@@ -419,6 +430,153 @@ function runScript(PDO $pdo, array $stmts, int $limit, ?string $db): array {
 function hasErrors(array $run): bool {
     foreach ($run['results'] as $res) { if ($res['kind'] === 'error') return true; }
     return false;
+}
+
+// --- Import of script files ---------------------------------------------------
+// The browser sends a big file in pieces, one request each: no upload or time limit of the
+// hosting is reached. Every request is a new MySQL connection, so the session the script
+// builds (USE, SET, @variables, open transaction...) is saved at the end of each one and
+// restored in the next. Temporary tables and LOCK TABLES cannot be carried over.
+
+const IMPORT_SECONDS    = 10;    // a request starts no more statements after this time
+const IMPORT_MAX_ERRORS = 50;    // errors detailed per request (all of them are counted)
+const LOST_CONNECTION   = [1053, 1927, 2006, 2013, 4031];
+const NUMERIC_TYPES     = ['TINY', 'SHORT', 'LONG', 'LONGLONG', 'INT24', 'FLOAT', 'DOUBLE', 'NEWDECIMAL', 'DECIMAL'];
+
+// Names of the session variables and @variables a statement may have changed
+function touchedVars(string $sql): array {
+    $code  = preg_replace('~^/\*!\d*\s*~', '', skipComments($sql));
+    $isSet = (bool)preg_match('/^SET\s/i', $code);
+    $vars  = [];
+    $users = [];
+    if ($isSet && !preg_match('/^SET\s+(@@)?(GLOBAL|PERSIST|PERSIST_ONLY|PASSWORD|DEFAULT\s+ROLE)\b/i', $code)) {
+        preg_match_all('/[a-z][a-z0-9_]*/', strtolower($code), $match);
+        $vars = $match[0];
+        if (array_intersect(['names', 'charset', 'character'], $vars)) {
+            array_push($vars, 'character_set_client', 'character_set_connection', 'character_set_results', 'collation_connection');
+        }
+        // These are restored apart, or belong to a single statement
+        $vars = array_diff(array_unique($vars), ['insert_id', 'last_insert_id', 'identity']);
+    }
+    if ($isSet || preg_match('/^CALL\s/i', $code) || preg_match('/\bINTO\s+@|@[\w.$]+\s*:=/i', $code)) {
+        preg_match_all('/(?<!@)@(?:`([^`]+)`|([\w.$]+))/', $code, $match, PREG_SET_ORDER);
+        foreach ($match as $item) $users[] = strtolower($item[2] ?? $item[1]);
+    }
+    return [$vars, array_unique($users)];
+}
+
+function saveSession(PDO $pdo, array $vars, array $users): array {
+    // In hex: with another character_set_results the name would not arrive as UTF-8
+    $db    = scalar($pdo, 'SELECT HEX(CONVERT(DATABASE() USING utf8mb4))');
+    $state = ['db' => $db !== null ? hex2bin($db) : '', 'vars' => [], 'users' => [], 'insert_id' => scalar($pdo, 'SELECT LAST_INSERT_ID()')];
+
+    if ($vars) {
+        // Any word of a SET ends up here: only the ones that are variables matter
+        $list  = implode(',', array_map(fn($name) => "'$name'", $vars));
+        $stmt  = $pdo->query("SHOW SESSION VARIABLES WHERE Variable_name IN ($list)");
+        $names = array_map('strtolower', $stmt->fetchAll(PDO::FETCH_COLUMN));
+        sort($names);   // character_set_connection goes before collation_connection, which it resets
+        foreach ($names as $name) {
+            try { $state['vars'][$name] = scalar($pdo, "SELECT @@SESSION.$name"); }
+            catch (PDOException $exc) {}   // global only
+        }
+    }
+
+    foreach ($users as $name) {
+        $var  = '@' . bkt($name);
+        $stmt = $pdo->query("SELECT $var, HEX($var), CHARSET($var), COLLATION($var)");
+        $type = ($stmt->getColumnMeta(0) ?: [])['native_type'] ?? '';
+        [$val, $hex, $charset, $collation] = $stmt->fetch(PDO::FETCH_NUM);
+        $stmt->closeCursor();
+        if ($val === null) continue;   // same as not defined
+        $state['users'][$name] = in_array($type, NUMERIC_TYPES, true)
+            ? ['num' => $val]
+            : ['hex' => $hex, 'charset' => $charset, 'collation' => $collation];
+    }
+    return $state;
+}
+
+function restoreSession(PDO $pdo, array $state): void {
+    foreach ($state['users'] ?? [] as $name => $item) {
+        $val = $item['num'] ?? "_{$item['charset']} X'{$item['hex']}' COLLATE {$item['collation']}";
+        $pdo->exec('SET @' . bkt((string)$name) . " = $val");
+    }
+    foreach ($state['vars'] ?? [] as $name => $val) {
+        // Numeric variables do not accept a quoted number
+        if ($val === null)                                $val = 'NULL';
+        elseif (!preg_match('/^-?\d+(\.\d+)?$/D', $val)) $val = $pdo->quote($val);
+        $pdo->exec('SET SESSION ' . bkt($name) . " = $val");
+    }
+    if (!empty($state['in_tx']))     $pdo->exec('START TRANSACTION');
+    if (!empty($state['insert_id'])) scalar($pdo, 'SELECT LAST_INSERT_ID(' . $state['insert_id'] . ')');
+}
+
+// Runs the complete statements of a piece of a script until the time is over.
+// $state is what the previous piece returned (only 'db' in the first one).
+// 'consumed' tells where the next piece must start: 0 = not even one statement fits, send more.
+function importChunk(array $conn, string $sql, array $state, bool $final, bool $force): array {
+    $pdo = pdo($conn, $state['db'] ?? '');
+    $pdo->setAttribute(MYQ_ATTR_BUFFERED, false);
+    restoreSession($pdo, $state);
+
+    $vars     = array_fill_keys(array_keys($state['vars']  ?? []), true);
+    $users    = array_fill_keys(array_keys($state['users'] ?? []), true);
+    $delim    = $state['delim'] ?? ';';
+    $start    = microtime(true);
+    $consumed = 0;
+    $lines    = 0;
+    $count    = 0;
+    $affected = 0;
+    $nErrors  = 0;
+    $errors   = [];
+    $stopped  = false;
+
+    foreach (scanSql($sql, $delim, $final) as $item) {
+        $piece = substr($sql, $consumed, $item['end'] - $consumed);
+        if ($item['sql'] !== null) {
+            try {
+                foreach (runStatement($pdo, $item['sql'], 1, firstKeyword($item['sql'])) as $set) {
+                    $affected += max(0, $set['affected'] ?? 0);
+                }
+                $count++;
+                [$newVars, $newUsers] = touchedVars($item['sql']);
+                $vars  += array_fill_keys($newVars,  true);
+                $users += array_fill_keys($newUsers, true);
+            } catch (PDOException $exc) {
+                $nErrors++;
+                if (count($errors) < IMPORT_MAX_ERRORS) {
+                    $blank    = strlen($piece) - strlen(ltrim($piece));
+                    $errors[] = [
+                        'line'  => $lines + substr_count($piece, "\n", 0, $blank),   // from the start of this piece
+                        'error' => $exc->getMessage(),
+                        'sql'   => substr($item['sql'], 0, 300),
+                    ];
+                }
+                $stopped = !$force || in_array($exc->errorInfo[1] ?? 0, LOST_CONNECTION, true);
+                if ($stopped) break;
+            }
+        }
+        $consumed = $item['end'];
+        $delim    = $item['delim'];
+        $lines   += substr_count($piece, "\n");
+        if (microtime(true) - $start > IMPORT_SECONDS) break;
+    }
+
+    $result = [
+        'consumed' => $consumed, 'lines' => $lines, 'statements' => $count, 'affected' => $affected,
+        'errors'   => $errors, 'error_count' => $nErrors, 'stopped' => $stopped, 'rolled_back' => false, 'state' => null,
+    ];
+    if ($stopped) {
+        // The connection ends here, and MySQL undoes the transaction that was open
+        $result['rolled_back'] = $pdo->inTransaction();
+        return $result;
+    }
+
+    // A transaction cannot outlive the connection: it is committed and opened again in the next piece
+    $inTx = $pdo->inTransaction();
+    if ($inTx) $pdo->exec('COMMIT');
+    $result['state'] = saveSession($pdo, array_keys($vars), array_map('strval', array_keys($users))) + ['delim' => $delim, 'in_tx' => $inTx];
+    return $result;
 }
 
 // --- API tokens ---------------------------------------------------------------

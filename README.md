@@ -30,8 +30,9 @@ git clone https://github.com/AlbinSoft/myquery.git
 
 Open it in the browser. **The first password you enter becomes the master
 password** (8 characters minimum), so do this right after uploading it.
-Then add a connection with the **+ Connection** button (on a shared hosting the
-host is usually `localhost`).
+Then add a connection with the **Connections** button (on a shared hosting the
+host is usually `localhost`). The same button lets you edit, duplicate and
+delete the ones you already have.
 
 ## Using it
 

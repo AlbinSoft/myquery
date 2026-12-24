@@ -79,6 +79,8 @@ const ICONS = {
     update:   'M12 3v12 M7 10l5 5 5-5 M5 21h14',
     tab:      'M3 7h18v13H3z M3 7l3-4h6l2 4',
     upload:   'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12',
+    server:   'M3 4h18v7H3z M3 13h18v7H3z M7 7.5h.01 M7 16.5h.01',
+    copy:     'M9 9h12v12H9z M5 15H3V3h12v2',
 };
 
 function Icon({ name, size = 14, fill = false }) {
@@ -162,6 +164,7 @@ const editorHeight = signal(lsGet('editorHeight', 220));
 
 // Dialogs
 const connDialog   = signal(null);    // connection being edited ({} = new)
+const connMgrOpen  = signal(false);
 const tokensOpen   = signal(false);
 const passwordOpen = signal(false);
 const historyOpen  = signal(false);
@@ -967,6 +970,52 @@ function ConnectionDialog() {
     </${Modal}>`;
 }
 
+// Hidden while ConnectionDialog is open, and shown again when it closes
+function ConnManagerDialog() {
+    const conns         = connections.value;
+    const [msg, setMsg] = useState(null);
+
+    function close() { connMgrOpen.value = false; }
+
+    async function doDuplicate(conn) {
+        setMsg(null);
+        try {
+            await api('duplicate_connection', { id: conn.id });
+            await loadConnections();
+        } catch (err) { setMsg(err.message); }
+    }
+
+    async function doDelete(conn) {
+        if (!confirm(`Delete the connection "${conn.name}"?`)) return;
+        setMsg(null);
+        try {
+            await api('delete_connection', { id: conn.id });
+            refreshConn(conn.id);
+            await loadConnections();
+        } catch (err) { setMsg(err.message); }
+    }
+
+    return html`<${Modal} title="Manage connections" onClose=${close}>
+        ${!conns.length && html`<p class="modal-text">No connections configured</p>`}
+        ${conns.map(conn => html`<div class="conn-mgr-item" key=${conn.id}>
+            <div class="conn-mgr-info">
+                <div class="conn-mgr-name">${conn.name}</div>
+                <div class="conn-mgr-host">${conn.user}@${conn.host}:${conn.port}</div>
+            </div>
+            <div class="conn-mgr-actions">
+                <button class="btn btn-sm" title="Edit" onClick=${() => connDialog.value = conn}><${Icon} name="edit" size=12 /></button>
+                <button class="btn btn-sm" title="Duplicate" onClick=${() => doDuplicate(conn)}><${Icon} name="copy" size=12 /></button>
+                <button class="btn btn-sm btn-danger" title="Delete" onClick=${() => doDelete(conn)}><${Icon} name="close" size=12 /></button>
+            </div>
+        </div>`)}
+        ${msg && html`<div class="test-msg err">${msg}</div>`}
+        <div class="modal-actions">
+            <button class="btn" onClick=${close}>Close</button>
+            <button class="btn btn-accent" onClick=${() => connDialog.value = {}}><${Icon} name="plus" size=12 /> New connection</button>
+        </div>
+    </${Modal}>`;
+}
+
 function TokensDialog() {
     const [list, setList]     = useState(null);
     const [form, setForm]     = useState({ name: '', scope: 'read', all: true, conns: [] });
@@ -1462,7 +1511,7 @@ function Header() {
     return html`<header class="header">
         <span class="brand">MyQuery</span>
         <span class="header-end">
-            <button class="btn" onClick=${() => connDialog.value = {}} title="New connection"><${Icon} name="plus" size=12 /> Connection</button>
+            <button class="btn" onClick=${() => connMgrOpen.value = true} title="Manage connections"><${Icon} name="server" size=12 /> Connections</button>
             <button class="btn" onClick=${() => tokensOpen.value = true} title="REST API tokens"><${Icon} name="key" size=12 /> API tokens</button>
             <button class="icon-btn" onClick=${() => passwordOpen.value = true} title="Change the master password"><${Icon} name="lock" /></button>
             <button class="icon-btn" onClick=${doUpdate} title="Update from GitHub"><${Icon} name="update" /></button>
@@ -1487,6 +1536,7 @@ function Workspace() {
             </main>
         </div>
         ${connDialog.value   && html`<${ConnectionDialog} key=${connDialog.value.id ?? 'new'} />`}
+        ${connMgrOpen.value  && !connDialog.value && html`<${ConnManagerDialog} />`}
         ${tokensOpen.value   && html`<${TokensDialog} />`}
         ${passwordOpen.value && html`<${PasswordDialog} />`}
         ${historyOpen.value  && html`<${HistoryDialog} />`}

@@ -273,6 +273,17 @@ try {
             ok(publicConn($conn));
         }
 
+        // Done here because the browser does not have the password.
+        // Tokens limited to the original connection do not get access to the copy.
+        case 'duplicate_connection': {
+            $conns = readConns();
+            $conn  = findConn($conns, (string)($body['id'] ?? '')) ?? fail('Connection not found');
+            $copy  = ['id' => uniqid('c', true), 'name' => $conn['name'] . ' - copy'] + $conn;
+            $conns[] = $copy;
+            writeConns($conns);
+            ok(publicConn($copy));
+        }
+
         case 'delete_connection': {
             $id    = (string)($body['id'] ?? '');
             $conns = array_filter(readConns(), fn($conn) => $conn['id'] !== $id);

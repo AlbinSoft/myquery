@@ -88,7 +88,9 @@ function runUpdate(): int {
     if (!class_exists('ZipArchive')) throw new RuntimeException('The server does not have the PHP zip extension');
     if (!is_writable(__DIR__))       throw new RuntimeException('The application directory is not writable');
 
-    $zipPath = tempnam(sys_get_temp_dir(), 'myquery');
+    // In the application folder: on some hostings PHP cannot write in the system temporary folder.
+    // .htaccess blocks the access by URL to .tmp files.
+    $zipPath = __DIR__ . '/update.' . bin2hex(random_bytes(8)) . '.tmp';
     try {
         downloadFile(UPDATE_URL, $zipPath);
 
@@ -150,7 +152,7 @@ function writeAuthHash(string $hash): void {
 
 function denyAuth(): void {
     http_response_code(401);
-    echo json_encode(['ok' => false, 'error' => 'Not authenticated', 'code' => 'auth_required']);
+    echo json_encode(['ok' => false, 'error' => 'Your session has expired. Log in again.', 'code' => 'auth_required']);
     exit;
 }
 

@@ -627,6 +627,7 @@ code, pre { font-family: var(--code); }
 }
 .modal-text b    { color: var(--text); }
 .modal-text code { color: var(--text); }
+.modal-text a    { color: var(--accent); font-weight: 700; }
 
 .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
 .field label { color: #888; font-size: 11px; }

@@ -1063,9 +1063,9 @@ function TokensDialog() {
 
     return html`<${Modal} title="REST API tokens" onClose=${() => tokensOpen.value = false} wide=${true}>
         <p class="modal-text">
-            Tokens give other applications and AI agents access to <code>restapi/v1</code>.
+            Tokens give other Applications and AI agents access to our application.
             A <b>read</b> token only runs SELECT, SHOW, DESCRIBE, EXPLAIN and WITH, inside a read-only transaction.
-            A <b>write</b> token runs any SQL. The full specification is in <code>openapi.yaml</code>.
+            A <b>write</b> token runs <b>any SQL</b>. The full specification is in <a href="openapi.yaml" target="_blank">openapi.yaml</a>.
         </p>
 
         ${created && html`<div class="token-created">
